@@ -760,7 +760,7 @@ editor_uri: "vscode://file{path}:{line}:{col}"
 models:
   embed: "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf"
   rerank: "hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf"
-  generate: "hf:TODO-hf-org/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf"
+  generate: "hf:BiteCloud/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf"
 
 # One entry per collection. The key is the collection name.
 collections:
@@ -1436,7 +1436,7 @@ qmd bench finetune/benchmarks/qmd-expansion-scifact-v1 --run raw
 npm run bench:expand -- \
   --benchmark finetune/benchmarks/qmd-expansion-scifact-v1 \
   --run default-vh \
-  --model hf:TODO-hf-org/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf
+  --model hf:BiteCloud/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf
 
 npm run bench:expand -- \
   --benchmark finetune/benchmarks/qmd-expansion-scifact-v1 \
@@ -1446,7 +1446,7 @@ npm run bench:expand -- \
 # Each named run reads expansions/<run-name>.jsonl.
 qmd bench finetune/benchmarks/qmd-expansion-scifact-v1 \
   --run default-vh \
-  --model hf:TODO-hf-org/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf
+  --model hf:BiteCloud/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf
 qmd bench finetune/benchmarks/qmd-expansion-scifact-v1 \
   --run qwen-1.7b-base --model <qwen-base-model-id>
 qmd bench finetune/benchmarks/qmd-expansion-scifact-v1 \
@@ -1606,7 +1606,7 @@ The default models are defined in `src/llm.ts` as HuggingFace URIs:
 ```typescript
 const DEFAULT_EMBED_MODEL = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf";
 const DEFAULT_RERANK_MODEL = "hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf";
-const DEFAULT_GENERATE_MODEL = "hf:TODO-hf-org/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf";
+const DEFAULT_GENERATE_MODEL = "hf:BiteCloud/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf";
 ```
 
 Override them per-role without touching source via the `models:` block in

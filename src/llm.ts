@@ -305,8 +305,7 @@ const DEFAULT_EMBED_MODEL = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma
 const DEFAULT_RERANK_MODEL = "hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf";
 // v2-VH SFT Q8_0 (sha256 0b939b9cce52765065b6a94be35f9d8430462f94fc5db157e3b1c0dd891af8f2).
 // It only works with the prompt/grammar/decoding in query-expansion-vh.ts.
-// TODO(vh-default-expansion): replace with the published HF repo URI.
-const DEFAULT_GENERATE_MODEL = "hf:TODO-hf-org/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf";
+const DEFAULT_GENERATE_MODEL = "hf:BiteCloud/qmd-query-expansion-vh-1.7B-gguf/qmd-query-expansion-vh-1.7B-q8_0.gguf";
 
 // Alternative generation models for query expansion:
 // LiquidAI LFM2 - hybrid architecture optimized for edge/on-device inference
