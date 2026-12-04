@@ -4789,6 +4789,164 @@ function shouldUsePrefixMatch(term: string): boolean {
   return lastSegment.length >= MIN_FTS_PREFIX_LENGTH && !FTS_STOP_WORDS.has(lastSegment);
 }
 
+const FTS_SOFT_MSM_POOL_LIMIT = 200;
+const FTS_SOFT_MSM_MISS_PENALTY = 0.45;
+const FTS_SOFT_MSM_LEN_BASE = 0.4;
+const FTS_SOFT_MSM_LEN_WEIGHT = 0.6;
+const STRONG_SIGNAL_INNER_LIMIT = 10;
+const NON_ASCII_PATTERN = /[^\x00-\x7f]/;
+
+interface ParsedFTS5Token {
+  ftsTerm: string;
+  /** FTS5-sanitized lowercase text (CJK characters already space-separated). */
+  sanitizedText: string;
+  len: number;
+  isPhrase: boolean;
+  isPrefix: boolean;
+  isCjk: boolean;
+}
+
+interface ParsedFTS5Query {
+  positive: ParsedFTS5Token[];
+  rawPositiveTerms: string[];
+  negative: string[];
+  usedStopwordFallback: boolean;
+}
+
+interface FtsSearchMeta {
+  relaxed: boolean;
+  queryTermCount: number;
+}
+
+// Carries FTS relaxation metadata from searchFTS to executeHybridRetrieval
+// without mutating the public SearchResult[] shape or breaking call spies.
+// Callers that pass `originalFts` into `executeHybridRetrieval` should pass the
+// array returned by `searchFTS` directly (without shallow-copying) to retain metadata.
+const ftsResultMeta = new WeakMap<SearchResult[], FtsSearchMeta>();
+
+function stripDiacriticsLower(text: string): string {
+  const lower = text.toLowerCase();
+  if (!NON_ASCII_PATTERN.test(lower)) return lower;
+  return lower.normalize("NFD").replace(/\p{Mn}+/gu, "");
+}
+
+function attachFtsNegatives(expr: string, negative: readonly string[]): string {
+  let result = expr;
+  for (const neg of negative) {
+    result = `${result} NOT ${neg}`;
+  }
+  return result;
+}
+
+function parseFTS5Query(query: string): ParsedFTS5Query {
+  const unfilteredPositive: ParsedFTS5Token[] = [];
+  const filteredPositive: ParsedFTS5Token[] = [];
+  const negative: string[] = [];
+
+  const pushTerm = (
+    ftsTerm: string,
+    sanitizedText: string,
+    len: number,
+    negated: boolean,
+    isStopWord: boolean,
+    isPhrase: boolean,
+    isCjk: boolean,
+  ) => {
+    if (negated) {
+      negative.push(ftsTerm);
+      return;
+    }
+    const tok: ParsedFTS5Token = {
+      ftsTerm,
+      sanitizedText,
+      len: Math.max(1, len),
+      isPhrase,
+      isPrefix: ftsTerm.endsWith("*"),
+      isCjk,
+    };
+    unfilteredPositive.push(tok);
+    if (!isStopWord) {
+      filteredPositive.push(tok);
+    }
+  };
+
+  let i = 0;
+  const s = query.trim();
+
+  while (i < s.length) {
+    // Skip whitespace
+    while (i < s.length && /\s/.test(s[i]!)) i++;
+    if (i >= s.length) break;
+
+    // Check for negation prefix
+    const negated = s[i] === '-';
+    if (negated) i++;
+
+    // Check for quoted phrase
+    if (s[i] === '"') {
+      const start = i + 1;
+      i++;
+      while (i < s.length && s[i] !== '"') i++;
+      const phrase = s.slice(start, i).trim();
+      i++; // skip closing quote
+      if (phrase.length > 0) {
+        const sanitized = sanitizeFTS5Phrase(phrase);
+        if (sanitized) {
+          const isCjk = containsCjk(phrase);
+          const displayLen = isCjk ? Array.from(phrase.replace(/\s+/g, "")).length : sanitized.length;
+          pushTerm(`"${sanitized}"`, sanitized, displayLen, negated, false, true, isCjk); // Exact phrase, no prefix match
+        }
+      }
+    } else {
+      // Plain term (until whitespace or quote)
+      const start = i;
+      while (i < s.length && !/[\s"]/.test(s[i]!)) i++;
+      const term = s.slice(start, i);
+
+      if (containsCjk(term)) {
+        const sanitized = sanitizeFTS5Phrase(term);
+        if (sanitized) {
+          const displayLen = Array.from(term.replace(/[^\p{L}\p{N}]+/gu, "")).length || sanitized.length;
+          pushTerm(`"${sanitized}"`, sanitized, displayLen, negated, false, true, true); // CJK phrase over character tokens
+        }
+      } else {
+        // Any separator inside the term (multi-agent, DEC-0054, 2026.4.10,
+        // src/lib/i18n.ts, @tobilu/qmd) split it at index time too, so the term
+        // has to be matched as the phrase those parts form. A term with no
+        // separator is one part and keeps its prefix match when long enough to
+        // avoid broad dictionary scans, which is what makes a plain word still
+        // match longer words that start with it.
+        const parts = splitFTS5CompoundTerm(term);
+        if (parts.length > 0) {
+          if (parts.length > 1) {
+            const joined = parts.join(' ');
+            pushTerm(`"${joined}"`, joined, joined.length, negated, false, true, false); // Phrase match (no prefix)
+          } else {
+            const single = parts[0]!;
+            const ftsTerm = shouldUsePrefixMatch(single)
+              ? `"${single}"*` // Prefix match
+              : `"${single}"`; // Exact token match
+            pushTerm(ftsTerm, single, single.length, negated, FTS_STOP_WORDS.has(single), false, false);
+          }
+        }
+      }
+    }
+  }
+
+  const usedStopwordFallback = filteredPositive.length === 0 && unfilteredPositive.length > 0;
+  const chosen = usedStopwordFallback ? unfilteredPositive : filteredPositive;
+  const rawPositiveTerms = chosen.map(t => t.ftsTerm);
+
+  const seen = new Set<string>();
+  const positive = chosen.filter(t => {
+    if (seen.has(t.ftsTerm)) return false;
+    seen.add(t.ftsTerm);
+    return true;
+  });
+
+  return { positive, rawPositiveTerms, negative, usedStopwordFallback };
+}
+
 /**
  * Parse lex query syntax into FTS5 query.
  *
@@ -4822,94 +4980,13 @@ function shouldUsePrefixMatch(term: string): boolean {
  *   src/lib/i18n.ts         → "src lib i18n ts"
  */
 export function buildFTS5Query(query: string): string | null {
-  const unfilteredPositive: string[] = [];
-  const filteredPositive: string[] = [];
-  const negative: string[] = [];
-
-  const pushTerm = (ftsTerm: string, negated: boolean, isStopWord = false) => {
-    if (negated) {
-      negative.push(ftsTerm);
-      return;
-    }
-    unfilteredPositive.push(ftsTerm);
-    if (!isStopWord) {
-      filteredPositive.push(ftsTerm);
-    }
-  };
-
-  let i = 0;
-  const s = query.trim();
-
-  while (i < s.length) {
-    // Skip whitespace
-    while (i < s.length && /\s/.test(s[i]!)) i++;
-    if (i >= s.length) break;
-
-    // Check for negation prefix
-    const negated = s[i] === '-';
-    if (negated) i++;
-
-    // Check for quoted phrase
-    if (s[i] === '"') {
-      const start = i + 1;
-      i++;
-      while (i < s.length && s[i] !== '"') i++;
-      const phrase = s.slice(start, i).trim();
-      i++; // skip closing quote
-      if (phrase.length > 0) {
-        const sanitized = sanitizeFTS5Phrase(phrase);
-        if (sanitized) {
-          pushTerm(`"${sanitized}"`, negated); // Exact phrase, no prefix match
-        }
-      }
-    } else {
-      // Plain term (until whitespace or quote)
-      const start = i;
-      while (i < s.length && !/[\s"]/.test(s[i]!)) i++;
-      const term = s.slice(start, i);
-
-      if (containsCjk(term)) {
-        const sanitized = sanitizeFTS5Phrase(term);
-        if (sanitized) {
-          pushTerm(`"${sanitized}"`, negated); // CJK phrase over character tokens
-        }
-      } else {
-        // Any separator inside the term (multi-agent, DEC-0054, 2026.4.10,
-        // src/lib/i18n.ts, @tobilu/qmd) split it at index time too, so the term
-        // has to be matched as the phrase those parts form. A term with no
-        // separator is one part and keeps its prefix match when long enough to
-        // avoid broad dictionary scans, which is what makes a plain word still
-        // match longer words that start with it.
-        const parts = splitFTS5CompoundTerm(term);
-        if (parts.length > 0) {
-          if (parts.length > 1) {
-            pushTerm(`"${parts.join(' ')}"`, negated); // Phrase match (no prefix)
-          } else {
-            const single = parts[0]!;
-            const ftsTerm = shouldUsePrefixMatch(single)
-              ? `"${single}"*` // Prefix match
-              : `"${single}"`; // Exact token match
-            pushTerm(ftsTerm, negated, FTS_STOP_WORDS.has(single));
-          }
-        }
-      }
-    }
-  }
-
-  const positive = filteredPositive.length > 0 ? filteredPositive : unfilteredPositive;
+  const parsed = parseFTS5Query(query);
 
   // If only negative terms or empty query, we can't search (FTS5 NOT is binary)
-  if (positive.length === 0) return null;
+  if (parsed.rawPositiveTerms.length === 0) return null;
 
-  // Join positive terms with AND
-  let result = positive.join(' AND ');
-
-  // Add NOT clause for negative terms
-  for (const neg of negative) {
-    result = `${result} NOT ${neg}`;
-  }
-
-  return result;
+  // Join positive terms with AND and attach NOT clauses for negative terms
+  return attachFtsNegatives(parsed.rawPositiveTerms.join(' AND '), parsed.negative);
 }
 
 /**
@@ -4951,12 +5028,23 @@ function compareFilepaths(a: { filepath: string }, b: { filepath: string }): num
   return a.filepath < b.filepath ? -1 : a.filepath > b.filepath ? 1 : 0;
 }
 
-export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
-  const names = scopedCollectionNames(collectionName);
+type RawFtsRow = {
+  filepath: string;
+  display_path: string;
+  title: string;
+  body: string;
+  hash: string;
+  bm25_score: number;
+  metadata_json: string | null;
+};
 
-  const ftsQuery = buildFTS5Query(query);
-  if (!ftsQuery) return [];
-
+function runRawFTSQuery(
+  db: Database,
+  ftsQuery: string,
+  limit: number,
+  names: string[] | undefined,
+  filter: MetadataFilter | undefined,
+): RawFtsRow[] {
   // Use a CTE to force FTS5 to run first, then filter by collection.
   // Without the CTE, SQLite's query planner combines FTS5 MATCH with the
   // collection filter in a single WHERE clause, which can cause it to
@@ -5016,14 +5104,86 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   sql += ` ORDER BY fm.bm25_score ASC, filepath ASC LIMIT ?`;
   params.push(limit);
 
-  const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; bm25_score: number; metadata_json: string | null }[];
-  return rows.map(row => {
+  return db.prepare(sql).all(...params) as RawFtsRow[];
+}
+
+function probeStrongSignalFTS(
+  db: Database,
+  query: string,
+  names: string[] | undefined,
+  filter: MetadataFilter | undefined,
+): { topScore: number; secondScore: number } | null {
+  // Use deduplicated positive terms (matching searchFTS) so repeated query terms
+  // cannot double-count BM25 and falsely trigger strong-signal bypass.
+  const parsed = parseFTS5Query(query);
+  if (parsed.positive.length === 0) return null;
+  const andQuery = attachFtsNegatives(parsed.positive.map(t => t.ftsTerm).join(" AND "), parsed.negative);
+
+  const params: (string | number)[] = [andQuery];
+  const scoped = Boolean(names || filter);
+
+  let sql = `
+    WITH fts_matches AS ${scoped ? "MATERIALIZED " : ""}(
+      SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) as bm25_score
+      FROM documents_fts
+      WHERE documents_fts MATCH ?
+      ${scoped ? "" : `ORDER BY bm25_score ASC LIMIT ${STRONG_SIGNAL_INNER_LIMIT}`}
+    )
+    SELECT fm.bm25_score
+    FROM fts_matches fm
+    JOIN documents d ON d.id = fm.rowid
+    ${filter ? "LEFT JOIN document_metadata dm ON dm.document_id = d.id" : ""}
+    WHERE d.active = 1
+  `;
+
+  if (names) {
+    sql += ` AND d.collection IN (SELECT value FROM json_each(?))`;
+    params.push(JSON.stringify(names));
+  }
+
+  if (filter) {
+    const compiledFilter = compileMetadataFilter(filter, "d");
+    sql += ` AND dm.extraction_version = ${METADATA_EXTRACTION_VERSION} AND dm.extraction_error IS NULL AND ${compiledFilter.sql}`;
+    params.push(...compiledFilter.params);
+  }
+
+  sql += ` ORDER BY fm.bm25_score ASC LIMIT 2`;
+
+  const rows = db.prepare(sql).all(...params) as { bm25_score: number }[];
+  if (rows.length === 0) return null;
+
+  return {
+    topScore: normalizeBm25Score(rows[0]!.bm25_score),
+    secondScore: rows[1] ? normalizeBm25Score(rows[1].bm25_score) : 0,
+  };
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function compileSoftMsmMatchers(tokens: readonly ParsedFTS5Token[]): { test: (textNorm: string) => boolean; len: number }[] {
+  // Match SQLite unicode61 token boundaries: every non-letter/non-number char
+  // (including `_`, `'`, punctuation, and symbols like `+`) is a separator,
+  // diacritics are stripped, and CJK runs are space-separated via normalizeCjkForFTS.
+  return tokens.map(token => {
+    const parts = stripDiacriticsLower(token.sanitizedText)
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean);
+    if (parts.length === 0) {
+      return { test: () => false, len: token.len };
+    }
+    const body = parts.map(escapeRegExp).join("[^\\p{L}\\p{N}]+");
+    const pat = token.isPrefix && !token.isPhrase
+      ? new RegExp(`(?:^|[^\\p{L}\\p{N}])${body}`, "u")
+      : new RegExp(`(?:^|[^\\p{L}\\p{N}])${body}(?:$|[^\\p{L}\\p{N}])`, "u");
+    return { test: (textNorm: string) => pat.test(textNorm), len: token.len };
+  });
+}
+
+function materializeFtsResults(db: Database, rows: readonly { row: RawFtsRow; score: number }[]): SearchResult[] {
+  return rows.map(({ row, score }) => {
     const collectionName = row.filepath.split('//')[1]?.split('/')[0] || "";
-    // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
-    // FTS5 BM25 scores are negative (e.g., -10 is strong, -2 is weak).
-    // |x| / (1 + |x|) maps: strong(-10)→0.91, medium(-2)→0.67, weak(-0.5)→0.33, none(0)→0.
-    // Monotonic and query-independent — no per-query normalization needed.
-    const score = Math.abs(row.bm25_score) / (1 + Math.abs(row.bm25_score));
     return {
       filepath: row.filepath,
       displayPath: row.display_path,
@@ -5040,6 +5200,102 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       source: "fts" as const,
     };
   });
+}
+
+function normalizeBm25Score(bm25Score: number): number {
+  // Convert bm25 (negative, lower is better) into a stable [0..1) score where higher is better.
+  // FTS5 BM25 scores are negative (e.g., -10 is strong, -2 is weak).
+  // |x| / (1 + |x|) maps: strong(-10)→0.91, medium(-2)→0.67, weak(-0.5)→0.33, none(0)→0.
+  // Monotonic and query-independent — no per-query normalization needed.
+  return Math.abs(bm25Score) / (1 + Math.abs(bm25Score));
+}
+
+export function searchFTS(db: Database, query: string, limit: number = 20, collectionName?: string | readonly string[], filter?: MetadataFilter): SearchResult[] {
+  if (limit <= 0) return [];
+  const names = scopedCollectionNames(collectionName);
+  const parsed = parseFTS5Query(query);
+  const n = parsed.positive.length;
+  if (n === 0) return [];
+
+  // Single-term queries and all-stopword fallback queries stay on exact/AND matching.
+  if (n === 1 || parsed.usedStopwordFallback) {
+    const ftsQuery = attachFtsNegatives(parsed.positive.map(t => t.ftsTerm).join(" AND "), parsed.negative);
+    const rows = runRawFTSQuery(db, ftsQuery, limit, names, filter);
+    const results = materializeFtsResults(db, rows.map(row => ({ row, score: normalizeBm25Score(row.bm25_score) })));
+    ftsResultMeta.set(results, { relaxed: false, queryTermCount: n });
+    return results;
+  }
+
+  // Short 2-term queries keep strict AND precision first, falling back to OR only on 0 hits.
+  // Quoted phrases intentionally participate uniformly as positive tokens in relaxed OR paths.
+  if (n === 2) {
+    const andQuery = attachFtsNegatives(parsed.positive.map(t => t.ftsTerm).join(" AND "), parsed.negative);
+    const andRows = runRawFTSQuery(db, andQuery, limit, names, filter);
+    if (andRows.length > 0) {
+      const results = materializeFtsResults(db, andRows.map(row => ({ row, score: normalizeBm25Score(row.bm25_score) })));
+      ftsResultMeta.set(results, { relaxed: false, queryTermCount: n });
+      return results;
+    }
+
+    const orQuery = attachFtsNegatives(`(${parsed.positive.map(t => t.ftsTerm).join(" OR ")})`, parsed.negative);
+    const orRows = runRawFTSQuery(db, orQuery, limit, names, filter);
+    const results = materializeFtsResults(
+      db,
+      orRows.map(row => ({ row, score: normalizeBm25Score(row.bm25_score * FTS_SOFT_MSM_MISS_PENALTY) })),
+    );
+    ftsResultMeta.set(results, { relaxed: true, queryTermCount: n });
+    return results;
+  }
+
+  // Multi-term queries (N >= 3): broad OR top-200 recall + Soft-MSM & length-weighted coverage rerank.
+  // Quoted phrases participate uniformly in OR + Soft-MSM while negations remain hard NOT exclusions.
+  const orQuery = attachFtsNegatives(`(${parsed.positive.map(t => t.ftsTerm).join(" OR ")})`, parsed.negative);
+  const poolLimit = Math.max(FTS_SOFT_MSM_POOL_LIMIT, limit);
+  const candidates = runRawFTSQuery(db, orQuery, poolLimit, names, filter);
+  if (candidates.length === 0) {
+    const empty: SearchResult[] = [];
+    ftsResultMeta.set(empty, { relaxed: true, queryTermCount: n });
+    return empty;
+  }
+
+  const matchers = compileSoftMsmMatchers(parsed.positive);
+  const hasCjkToken = parsed.positive.some(t => t.isCjk);
+  const mSoft = n <= 5 ? 2 : 3;
+  let totalLen = 0;
+  for (const m of matchers) totalLen += m.len;
+
+  const rescored = candidates.map(row => {
+    // Match against display_path (same value indexed in documents_fts.filepath), not `qmd://...`.
+    const rawText = `${row.display_path}\n${row.title}\n${row.body}`;
+    const textNorm = stripDiacriticsLower(hasCjkToken ? normalizeCjkForFTS(rawText) : rawText);
+    let matchedCount = 0;
+    let matchedLen = 0;
+    for (const m of matchers) {
+      if (m.test(textNorm)) {
+        matchedCount++;
+        matchedLen += m.len;
+      }
+    }
+    const gate = matchedCount >= mSoft ? 1.0 : FTS_SOFT_MSM_MISS_PENALTY;
+    const lenCoord = totalLen > 0 ? matchedLen / totalLen : 0;
+    const rankScore = Math.abs(row.bm25_score) * gate * (FTS_SOFT_MSM_LEN_BASE + FTS_SOFT_MSM_LEN_WEIGHT * lenCoord);
+    return {
+      row,
+      filepath: row.filepath,
+      matchedCount,
+      rankScore,
+      score: normalizeBm25Score(rankScore),
+    };
+  });
+
+  rescored.sort((a, b) => b.rankScore - a.rankScore || compareFilepaths(a, b));
+  const top = rescored.slice(0, limit);
+  const results = materializeFtsResults(db, top);
+  ftsResultMeta.set(results, {
+    relaxed: (top[0]?.matchedCount ?? 0) < n,
+    queryTermCount: n,
+  });
+  return results;
 }
 
 // =============================================================================
@@ -6474,13 +6730,15 @@ export type RankedListMeta = {
   source: "fts" | "vec";
   queryType: "original" | "lex" | "vec" | "hyde";
   query: string;
+  /** True when FTS relied on relaxed OR / partial-term matching instead of full-term match. */
+  relaxed?: boolean;
 };
 
 /**
  * RRF list weights for hybridQuery.
  *
  * Original-query retrieval paths are the primary evidence and get 2x weight:
- * - original FTS
+ * - original FTS (when exact / all-term matched; downweighted to 1x when relaxed)
  * - original vector search
  *
  * Expansion-derived lists (lex/vec/hyde) stay at 1x regardless of list order,
@@ -6488,7 +6746,9 @@ export type RankedListMeta = {
  * original vector boost.
  */
 export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] {
-  return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
+  return rankedListMeta.map(meta =>
+    meta.queryType === "original" && !meta.relaxed ? 2.0 : 1.0
+  );
 }
 
 export interface ExecuteHybridRetrievalOptions {
@@ -6580,10 +6840,28 @@ export async function executeHybridRetrieval(
   // on eligible documents. Benchmark callers that pin originalFts skip the
   // probe and the shortcut entirely (frozen-expansion runs).
   const initialFts = options.originalFts ?? store.searchFTS(query, perListLimit, collection, filter);
-  const topScore = initialFts[0]?.score ?? 0;
-  const secondScore = initialFts[1]?.score ?? 0;
+  const initialFtsMeta = ftsResultMeta.get(initialFts);
+  let topScore = initialFts[0]?.score ?? 0;
+  let secondScore = initialFts[1]?.score ?? 0;
+
+  // For multi-term Soft-MSM FTS queries (N >= 3), OR relaxation compresses the
+  // top-1 vs top-2 score gap; probe Tier-1 strict AND (LIMIT 2, no body read)
+  // so exact-match queries retain the strong-signal expansion shortcut.
+  if (
+    options.originalFts === undefined
+    && !intent
+    && initialFts.length > 0
+    && initialFtsMeta
+    && initialFtsMeta.queryTermCount >= 3
+  ) {
+    const probe = probeStrongSignalFTS(store.db, query, scopedCollectionNames(collection), filter);
+    topScore = probe?.topScore ?? 0;
+    secondScore = probe?.secondScore ?? 0;
+  }
+
   const hasStrongSignal = options.originalFts === undefined && !intent
     && initialFts.length > 0
+    && !(initialFtsMeta?.queryTermCount === 2 && initialFtsMeta.relaxed)
     && topScore >= STRONG_SIGNAL_MIN_SCORE
     && (topScore - secondScore) >= STRONG_SIGNAL_MIN_GAP;
 
@@ -6599,14 +6877,22 @@ export async function executeHybridRetrieval(
     : await store.expandQuery(query));
 
   hooks?.onExpand?.(query, expanded, Date.now() - expandStart);
-  // Seed with initial FTS results (avoid re-running original query FTS)
+  // Seed with initial FTS results (avoid re-running original query FTS).
+  // If Tier-1 strict AND confirmed a strong signal, keep full 2x FTS weight even
+  // if literal JS coverage marked relaxed (e.g., Porter-stemmed exact match).
   if (initialFts.length > 0) {
     for (const r of initialFts) docidMap.set(r.filepath, r.docid);
     rankedLists.push(initialFts.map(r => ({
       file: r.filepath, displayPath: r.displayPath,
       title: r.title, body: r.body || "", score: r.score,
     })));
-    rankedListMeta.push({ source: "fts", queryType: "original", query });
+    const isOriginalFtsRelaxed = Boolean(initialFtsMeta?.relaxed) && !hasStrongSignal;
+    rankedListMeta.push({
+      source: "fts",
+      queryType: "original",
+      query,
+      ...(isOriginalFtsRelaxed ? { relaxed: true } : {}),
+    });
   }
 
   // Step 3: Route searches by query type
