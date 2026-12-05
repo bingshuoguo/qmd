@@ -1,7 +1,7 @@
 {
-  "name": "@tobilu/qmd",
+  "name": "qmde",
   "version": "2.8.3",
-  "description": "Query Markup Documents - On-device hybrid search for markdown files with BM25, vector search, and LLM reranking",
+  "description": "QMD Enhanced - On-device hybrid search for markdown files with Soft-MSM BM25, vector search, VH query expansion, and rank-fusion LLM reranking",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -12,7 +12,7 @@
     }
   },
   "bin": {
-    "qmd": "bin/qmd"
+    "qmde": "bin/qmd"
   },
   "files": [
     "bin/",
@@ -56,11 +56,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tobi/qmd.git"
+    "url": "git+https://github.com/bingshuoguo/qmd-enhanced.git"
   },
-  "homepage": "https://github.com/tobi/qmd#readme",
+  "homepage": "https://github.com/bingshuoguo/qmd-enhanced#readme",
   "bugs": {
-    "url": "https://github.com/tobi/qmd/issues"
+    "url": "https://github.com/bingshuoguo/qmd-enhanced/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.0.0",
@@ -126,6 +126,6 @@
     "local-ai",
     "llm"
   ],
-  "author": "Tobi Lutke <tobi@lutke.com>",
+  "author": "bingshuoguo",
   "license": "MIT"
 }

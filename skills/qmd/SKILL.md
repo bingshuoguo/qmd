@@ -2,11 +2,11 @@
 name: qmd
 description: Search local markdown knowledge bases, notes, docs, and wikis with QMD. Use when users ask to find notes, retrieve documents, inspect a wiki, answer from indexed markdown, or set up QMD access.
 license: MIT
-compatibility: Requires qmd CLI or MCP server. Install via `npm install -g @tobilu/qmd`.
+compatibility: Requires qmde (or qmd) CLI or MCP server. Install via `npm install -g qmde`.
 metadata:
-  author: tobi
-  version: "2.3.0"
-allowed-tools: Bash(qmd:*), mcp__qmd__*
+  author: bingshuoguo
+  version: "2.8.3"
+allowed-tools: Bash(qmde:*), Bash(qmd:*), mcp__qmde__*, mcp__qmd__*
 ---
 
 # QMD - Query Markdown Documents
@@ -316,10 +316,10 @@ Only mutate indexes when the user asked for setup or maintenance. Searching and
 retrieving are safe; collection/index mutation is not a casual first step.
 
 ```bash
-npm install -g @tobilu/qmd
-qmd collection add ~/notes --name notes
-qmd update
-qmd embed
+npm install -g qmde
+qmde collection add ~/notes --name notes
+qmde update
+qmde embed
 ```
 
 Health and diagnostics:

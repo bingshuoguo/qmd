@@ -3,9 +3,9 @@
 ## Install
 
 ```bash
-npm install -g @tobilu/qmd
-qmd collection add ~/path/to/markdown --name myknowledge
-qmd embed
+npm install -g qmde
+qmde collection add ~/path/to/markdown --name myknowledge
+qmde embed
 ```
 
 ## Configure MCP Client
@@ -14,7 +14,7 @@ qmd embed
 ```json
 {
   "mcpServers": {
-    "qmd": { "command": "qmd", "args": ["mcp"] }
+    "qmde": { "command": "qmde", "args": ["mcp"] }
   }
 }
 ```
@@ -23,7 +23,7 @@ qmd embed
 ```json
 {
   "mcpServers": {
-    "qmd": { "command": "qmd", "args": ["mcp"] }
+    "qmde": { "command": "qmde", "args": ["mcp"] }
   }
 }
 ```

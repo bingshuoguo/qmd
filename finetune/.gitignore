@@ -23,6 +23,9 @@ data/public-distill-*/
 # run results. Same rule as above -- provenance lives in the evaluation manifest.
 data/public-eval-*/
 
+# OPD teacher qualification data and run outputs (provenance lives in evaluation-manifest.json)
+data/opd-v1/
+
 # Eval results
 evals/results_*.jsonl
 

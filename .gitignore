@@ -22,9 +22,11 @@ artifacts/
 # Documentation work products are local by default.
 /docs/**/*.md
 /docs/*.md
+!/docs/guides/
+!/docs/guides/*.md
 /docs/specs/
 /docs/superpowers/
-/docs/qmd-architecture-overview.html
+/docs/*.html
 finetune/outputs/
 finetune/data/external/
 finetune/data/train/
