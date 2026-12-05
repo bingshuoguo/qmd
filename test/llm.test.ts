@@ -32,6 +32,7 @@ import {
   resolveModels,
   pullModels,
   withLLMSession,
+  withLLMSessionForLlm,
   canUnloadLLM,
   SessionReleasedError,
   inspectGgufFile,
@@ -1526,5 +1527,123 @@ describe("LlamaCpp generate sequence dispose (node-llama-cpp 3.20)", () => {
     } finally {
       setNodeLlamaCppModuleForTest(null);
     }
+  });
+});
+
+// =============================================================================
+// Per-instance session protection (no models needed; runs in CI)
+// =============================================================================
+
+describe("per-instance LLM session protection", () => {
+  type FakeContext = { dispose: ReturnType<typeof vi.fn> };
+  const fakeContext = (dispose: () => Promise<void> = async () => {}): FakeContext => ({ dispose: vi.fn(dispose) });
+  type LlamaInternals = {
+    embedContexts: FakeContext[];
+    rerankContexts: FakeContext[];
+    embedContextsCreatePromise: Promise<unknown> | null;
+    touchActivity(): void;
+  };
+  const internals = (llm: LlamaCpp): LlamaInternals => llm as any;
+
+  test("a session on one instance does not block another instance or the default", async () => {
+    const a = new LlamaCpp();
+    const b = new LlamaCpp();
+    await withLLMSessionForLlm(a, async () => {
+      expect(a.canUnload()).toBe(false);
+      expect(b.canUnload()).toBe(true);
+      expect(canUnloadLLM()).toBe(true);
+    });
+    expect(a.canUnload()).toBe(true);
+  });
+
+  test("concurrent sessions on one instance are counted until all exit, including by throwing", async () => {
+    const llm = new LlamaCpp();
+    let releaseFirst!: () => void;
+    const first = withLLMSessionForLlm(llm, () => new Promise<void>(resolve => { releaseFirst = resolve; }));
+    const second = withLLMSessionForLlm(llm, async () => { throw new Error("boom"); });
+
+    await expect(second).rejects.toThrow("boom");
+    expect(llm.canUnload()).toBe(false);
+
+    releaseFirst();
+    await first;
+    expect(llm.canUnload()).toBe(true);
+  });
+
+  test("maxDuration releases the lease of a session that never settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const llm = new LlamaCpp();
+      let settle!: () => void;
+      const pending = withLLMSessionForLlm(llm, (session) => new Promise<boolean>(resolve => {
+        settle = () => resolve(session.isValid);
+      }), { maxDuration: 1000 });
+
+      expect(llm.canUnload()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(llm.canUnload()).toBe(true);
+
+      settle();
+      expect(await pending).toBe(false);
+      expect(llm.canUnload()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("idle timer does not unload during a session and unloads after it", async () => {
+    vi.useFakeTimers();
+    try {
+      const llm = new LlamaCpp({ inactivityTimeoutMs: 1000 });
+      const ctx = fakeContext();
+      internals(llm).embedContexts = [ctx];
+
+      let endSession!: () => void;
+      const session = withLLMSessionForLlm(llm, async () => {
+        internals(llm).touchActivity();
+        await new Promise<void>(resolve => { endSession = resolve; });
+      });
+
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(ctx.dispose).not.toHaveBeenCalled();
+
+      endSession();
+      await session;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(ctx.dispose).toHaveBeenCalledTimes(1);
+      expect(internals(llm).embedContexts).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("unloadIdleResources detaches contexts before awaiting their disposal", async () => {
+    const llm = new LlamaCpp();
+    let finishDispose!: () => void;
+    const slow = fakeContext(() => new Promise<void>(resolve => { finishDispose = resolve; }));
+    const rerank = fakeContext();
+    internals(llm).embedContexts = [slow];
+    internals(llm).rerankContexts = [rerank];
+
+    const unloading = llm.unloadIdleResources();
+    // Disposal of the first context is still pending, yet no caller can pick it up.
+    expect(internals(llm).embedContexts).toEqual([]);
+    expect(internals(llm).rerankContexts).toEqual([]);
+
+    finishDispose();
+    await unloading;
+    expect(slow.dispose).toHaveBeenCalledTimes(1);
+    expect(rerank.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  test("unloadIdleResources skips while a context creation is in flight", async () => {
+    const llm = new LlamaCpp();
+    const ctx = fakeContext();
+    internals(llm).embedContexts = [ctx];
+    internals(llm).embedContextsCreatePromise = new Promise(() => {});
+
+    await llm.unloadIdleResources();
+    expect(ctx.dispose).not.toHaveBeenCalled();
+    expect(internals(llm).embedContexts).toEqual([ctx]);
   });
 });
