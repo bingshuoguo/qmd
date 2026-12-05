@@ -21,6 +21,23 @@
 
 ### Fixed
 
+- SDK stores keep their own config source: two stores open in one process no
+  longer overwrite each other's YAML/inline write-through target, and closing
+  one no longer resets the other's. Closing an MCP or bench store also no
+  longer resets the CLI's project-local `.qmd` config source.
+- Session leases are tracked per `LlamaCpp` instance, so a store's idle timer
+  no longer unloads models during `store.embed()` or `qmd embed`. SDK
+  `search`, `searchVector`, and `expandQuery` hold a lease too. Idle unload
+  waits for in-flight model/context loads and detaches contexts before
+  disposing them, so a concurrent call creates fresh ones instead of getting
+  a disposed object. A session past its `maxDuration` releases its lease.
+- The MCP HTTP server caps request bodies at 1 MiB (override with
+  `QMD_HTTP_MAX_BODY_BYTES`). An oversized `Content-Length` gets a `413` JSON
+  error without the body being read; a body that grows past the limit while
+  streaming is cut off, which may close the connection instead of answering.
+- `qmd ls`, `qmd status`, `qmd multi-get`, `qmd doctor` and `qmd collection
+  list` run their SQL through store helpers again (no inline SQL under
+  `src/cli/`, enforced by a test). Output is unchanged.
 - `qmd doctor` selects vector sample identities before loading document bodies,
   avoiding excessive SQLite memory use on large indexes with duplicate paths.
   #978 (thanks @naveenspark)

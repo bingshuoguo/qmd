@@ -13,6 +13,8 @@ import { unlinkSync } from "node:fs";
 import { mkdtemp, writeFile, readdir, unlink, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { connect } from "node:net";
+import { request as httpRequest } from "node:http";
 import YAML from "yaml";
 import type { CollectionConfig } from "../src/collections.js";
 import { setConfigIndexName } from "../src/collections.js";
@@ -1535,6 +1537,82 @@ describe("MCP HTTP Transport — 2026-07-28 protocol", () => {
     expect(rebuilt.status).toBe(200);
     expect(rebuilt.instructions).not.toBe(ahead.instructions);
     expect(documentCount(rebuilt.instructions)).toBe(activeDocuments());
+  });
+
+  describe("request body limit", () => {
+    const LIMIT = 1024 * 1024;
+
+    /** Send only the request head (no body) and return the raw response. */
+    function sendHeadOnly(path: string, contentLength: number): Promise<string> {
+      return new Promise((resolve, reject) => {
+        const socket = connect(handle!.port, "localhost");
+        let raw = "";
+        socket.setEncoding("utf8");
+        socket.on("data", chunk => { raw += chunk; });
+        socket.on("close", () => resolve(raw));
+        socket.on("error", reject);
+        socket.write(
+          `POST ${path} HTTP/1.1\r\nHost: localhost:${handle!.port}\r\n` +
+          `Content-Type: application/json\r\nContent-Length: ${contentLength}\r\n\r\n`,
+        );
+      });
+    }
+
+    function parseRaw(raw: string): { status: number; headers: string; body: string } {
+      const [head = "", body = ""] = raw.split("\r\n\r\n");
+      return { status: Number(head.split(" ")[1]), headers: head.toLowerCase(), body };
+    }
+
+    test("a body within the limit is accepted", async () => {
+      const res = await fetch(`${baseUrl}/metadata`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ padding: "x".repeat(LIMIT - 100) }),
+      });
+      expect(res.status).not.toBe(413);
+    });
+
+    test("an oversized Content-Length on a REST endpoint gets 413 without reading the body", async () => {
+      const res = parseRaw(await sendHeadOnly("/metadata", LIMIT + 1));
+      expect(res.status).toBe(413);
+      expect(res.headers).toContain("connection: close");
+      expect(JSON.parse(res.body)).toEqual({ error: `Payload Too Large: Request body exceeds ${LIMIT} bytes` });
+    });
+
+    test("an oversized Content-Length on /mcp gets a JSON-RPC 413", async () => {
+      const res = parseRaw(await sendHeadOnly("/mcp", 50 * LIMIT));
+      expect(res.status).toBe(413);
+      expect(JSON.parse(res.body)).toEqual({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: `Payload Too Large: Request body exceeds ${LIMIT} bytes` },
+        id: null,
+      });
+    });
+
+    test("an oversized chunked body is cut off by bytes, and the server keeps serving", async () => {
+      // 400,000 three-byte characters: ~1.2 MB in bytes but under 1 Mi characters.
+      const chunk = "中".repeat(20_000);
+      const outcome = await new Promise<number | "socket-error">((resolve) => {
+        const req = httpRequest({
+          host: "localhost",
+          port: handle!.port,
+          path: "/query",
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Transfer-Encoding": "chunked" },
+        }, res => {
+          res.resume();
+          res.on("end", () => resolve(res.statusCode ?? 0));
+        });
+        req.on("error", () => resolve("socket-error"));
+        for (let i = 0; i < 20; i++) req.write(chunk);
+        req.end();
+      });
+      // The 413 is best-effort once the body is streaming; memory is what's bounded.
+      expect([413, "socket-error"]).toContain(outcome);
+
+      const health = await fetch(`${baseUrl}/health`);
+      expect(health.status).toBe(200);
+    });
   });
 });
 
