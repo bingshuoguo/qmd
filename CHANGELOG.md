@@ -31,6 +31,9 @@
   waits for in-flight model/context loads and detaches contexts before
   disposing them, so a concurrent call creates fresh ones instead of getting
   a disposed object. A session past its `maxDuration` releases its lease.
+- `qmd ls`, `qmd status`, `qmd multi-get`, `qmd doctor` and `qmd collection
+  list` run their SQL through store helpers again (no inline SQL under
+  `src/cli/`, enforced by a test). Output is unchanged.
 - `qmd doctor` selects vector sample identities before loading document bodies,
   avoiding excessive SQLite memory use on large indexes with duplicate paths.
   #978 (thanks @naveenspark)

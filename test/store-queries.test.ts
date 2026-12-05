@@ -9,6 +9,7 @@
 
 import { describe, test, expect, beforeEach, afterEach } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
+import { readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "../src/db.js";
@@ -24,12 +25,10 @@ import {
   countActiveDocuments,
   countContentVectors,
   getLatestDocumentModifiedAt,
-  findDocumentRef,
   getDocumentHash,
   getDocumentContent,
   countDocumentsInCollection,
   listDocumentsWithMeta,
-  sampleEmbeddedChunks,
   getSqliteVersion,
   getVecVersion,
   getEmbeddingFingerprintGroups,
@@ -131,39 +130,6 @@ describe("getLatestDocumentModifiedAt", () => {
   });
 });
 
-describe("findDocumentRef", () => {
-  test("resolves a qmd:// virtual path by exact collection+path", async () => {
-    await seedDoc("c1", "a/b.md", { body: "hello body" });
-    const ref = findDocumentRef(db, "qmd://c1/a/b.md");
-    expect(ref).not.toBeNull();
-    expect(ref?.collection).toBe("c1");
-    expect(ref?.path).toBe("a/b.md");
-    expect(ref?.virtual_path).toBe("qmd://c1/a/b.md");
-    expect(ref?.body_length).toBe("hello body".length);
-  });
-
-  test("resolves a bare path by exact match", async () => {
-    await seedDoc("c1", "a/b.md");
-    expect(findDocumentRef(db, "a/b.md")?.path).toBe("a/b.md");
-  });
-
-  test("falls back to suffix match when there is no exact path", async () => {
-    await seedDoc("c1", "a/b.md");
-    expect(findDocumentRef(db, "b.md")?.path).toBe("a/b.md");
-  });
-
-  test("returns null when nothing matches", async () => {
-    await seedDoc("c1", "a/b.md");
-    expect(findDocumentRef(db, "nope.md")).toBeNull();
-  });
-
-  test("excludes inactive documents", async () => {
-    await seedDoc("c1", "a/b.md", { active: 0 });
-    expect(findDocumentRef(db, "a/b.md")).toBeNull();
-    expect(findDocumentRef(db, "qmd://c1/a/b.md")).toBeNull();
-  });
-});
-
 describe("getDocumentHash", () => {
   test("returns the content hash for an active doc, null otherwise", async () => {
     const hash = await seedDoc("c1", "a.md");
@@ -217,23 +183,17 @@ describe("listDocumentsWithMeta", () => {
     const rows = listDocumentsWithMeta(db, "c1", "sub/");
     expect(rows.map(r => r.path)).toEqual(["sub/x.md", "sub/y.md"]);
   });
-});
 
-describe("sampleEmbeddedChunks", () => {
-  test("samples embedded chunks for a model+fingerprint, joined to active doc", async () => {
-    const hash = await seedDoc("c1", "a.md", { body: "hello world body" });
-    store.ensureVecTable(3);
-    insertEmbedding(db, hash, 0, 0, new Float32Array([1, 2, 3]), "m1", new Date().toISOString(), 1, "fp1");
-
-    const rows = sampleEmbeddedChunks(db, "m1", "fp1", 5);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.hash).toBe(hash);
-    expect(rows[0]?.seq).toBe(0);
-    expect(rows[0]?.body).toBe("hello world body");
-    expect(rows[0]?.path).toBe("a.md");
-
-    // A different fingerprint matches nothing.
-    expect(sampleEmbeddedChunks(db, "m1", "other", 5)).toHaveLength(0);
+  test("matches LIKE wildcards in the prefix literally", async () => {
+    await seedDoc("c1", "2026_06/a.md");
+    await seedDoc("c1", "2026-06/b.md");
+    await seedDoc("c1", "100%/c.md");
+    await seedDoc("c1", "1000/d.md");
+    await seedDoc("c1", "a#b/e.md");
+    await seedDoc("c1", "axb/f.md");
+    expect(listDocumentsWithMeta(db, "c1", "2026_06").map(r => r.path)).toEqual(["2026_06/a.md"]);
+    expect(listDocumentsWithMeta(db, "c1", "100%").map(r => r.path)).toEqual(["100%/c.md"]);
+    expect(listDocumentsWithMeta(db, "c1", "a#b").map(r => r.path)).toEqual(["a#b/e.md"]);
   });
 });
 
@@ -261,5 +221,22 @@ describe("getEmbeddingFingerprintGroups", () => {
     const fpB = rows.find(r => r.fingerprint === "fpB");
     expect(fpB?.docs).toBe(1);
     expect(fpB?.chunks).toBe(1);
+  });
+});
+
+// The CLI must not run SQL itself; queries live in src/store.ts. Upstream's
+// qmd.ts has inline SQL, so a merge can silently bring it back.
+describe("CLI SQL ownership", () => {
+  test("src/cli contains no inline database calls", () => {
+    const cliDir = new URL("../src/cli/", import.meta.url);
+    const offenders: string[] = [];
+    for (const name of readdirSync(cliDir)) {
+      if (!name.endsWith(".ts")) continue;
+      const lines = readFileSync(new URL(name, cliDir), "utf-8").split("\n");
+      lines.forEach((line, i) => {
+        if (/\.\s*(?:prepare|exec|transaction)\s*\(/.test(line)) offenders.push(`src/cli/${name}:${i + 1}: ${line.trim()}`);
+      });
+    }
+    expect(offenders).toEqual([]);
   });
 });
