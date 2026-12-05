@@ -36,16 +36,48 @@ All inference runs locally via `node-llama-cpp` and GGUF models. The default VH-
 | **Evaluation** | Legacy v1 fixture checks | **Bench v2**: canonical qrels (`nDCG@10`, `R@1..30`, `MRR@10`), frozen index fingerprints, resumable expansion generation, and offline injection seams |
 | **Packaging** | `@tobilu/qmd` (`qmd` CLI) | `qmde` package & CLI — coexists side-by-side with `qmd` and reuses existing `~/.config/qmd` & `~/.cache/qmd` |
 
-### Measured Retrieval Gains
+### Head-to-Head Benchmark: Upstream `tobi/qmd` vs `qmde`
 
-Evaluated on frozen public BEIR / FreshStack benchmarks (paired stratified bootstrap, 20,000 resamples; zero index rebuilds):
+Evaluated side-by-side on the **same read-only SQLite index** (256,673 docs, `embeddinggemma-300M-Q8_0`, `Qwen3-Reranker-0.6B-Q8_0` on `node-llama-cpp 3.20.0`, `per_list_limit=30`, `candidate_limit=40`) across **5 public BEIR / FreshStack benchmarks (2,253 queries: 3 main + 2 out-of-domain)** with dataset-stratified paired bootstrap (20,000 resamples, `seed=42`).
 
-| Pipeline / Milestone | Benchmarks (Queries) | Baseline `nDCG@10` | Enhanced `nDCG@10` | Key Impact |
-|---|---|---:|---:|---|
-| **Pure BM25 (`qmde search`)** — Soft-MSM vs strict `AND` | 5 sets (2,254 q: FiQA, SciFact, Android, Webmasters, FreshStack) | `0.1060` | **`0.3668`** (`+0.2608`) | Zero-hit rate **`71.1% → 0.03%`**, R@30 `+0.4078` |
-| **Reranker Fusion** — Rank Fusion vs position-aware blend | 3 sets (1,647 q: FiQA, SciFact, Android) | `0.539` | **`0.588`** (`+0.049`) | Fixes non-monotonic score blending |
-| **Query Expansion** — v2-VH SFT (Q8_0, Profile D) | 3 sets (1,647 q) | `0.588` | **`0.591`** | Significant R@30 `+1.6–3.2pp`, Pool Recall `+2.7pp` |
-| **Full Online Hybrid (`qmde query`)** — Soft-MSM + v2-VH + Rank Fusion | 3 sets (1,647 q) | `0.5906` | **`0.5968`** (`+0.0062`) | Positive on all 3 sets (FiQA `0.4718`, SciFact `0.7849`, Android `0.5336`), Pool R@40 `+0.0128` |
+- **Upstream `tobi/qmd` (`v2.8.3` / `v2.9.0` default retrieval)**: strict `AND` BM25 + official `tobil/qmd-query-expansion-1.7B` (`lex`/`vec`/`hyde`) + position-aware rerank blend *(using the fixed `node-llama-cpp 3.20.0` reranker so upstream is not penalized by its earlier double-sigmoid bug)*.
+- **`qmde` (current `main` default)**: Soft-MSM BM25 + `BiteCloud/qmd-query-expansion-vh-1.7B-gguf` (Q8_0, Profile D) + adaptive `w1` RRF weight + Rank Fusion.
+
+#### 5-Dataset Overall Macro (FiQA, SciFact, CQADup-Android, CQADup-Webmasters, FreshStack)
+
+| CLI Command | Upstream `tobi/qmd` `nDCG@10` | `qmde` `nDCG@10` | Δ `nDCG@10` (95% CI) | `R@10` (Up → `qmde`) | `R@30` (Up → `qmde`) | Key Impact |
+|---|---:|---:|---:|---:|---:|---|
+| **`search`** (Pure BM25) | `0.0974` | **`0.3673`** | **`+0.2699*`** `[+0.2532, +0.2871]` | `0.1009 → 0.4249` | `0.1029 → 0.5256` | Zero-hit rate **`73.4% → 0.03%`** |
+| **`query --no-rerank`** (Hybrid RRF) | `0.4268` | **`0.4696`** | **`+0.0428*`** `[+0.0326, +0.0530]` | `0.5236 → 0.5656` | `0.6552 → 0.6939` | `MRR@10` `0.4466 → 0.4948` |
+| **`query`** (Full Hybrid + Rerank) | `0.4343` | **`0.5051`** | **`+0.0709*`** `[+0.0597, +0.0820]` | `0.5344 → 0.5995` | `0.6677 → 0.7103` | Pool `R@40` **`0.6814 → 0.7281`**, `MRR@10` `0.4563 → 0.5295` |
+
+*\* All gains are statistically significant (`95%` bootstrap CI strictly above `0`), with positive deltas on **every individual dataset** across both main and out-of-domain splits (zero regressions). One 72 KB FreshStack query (`000549`) exceeded the reranker context limit on both arms (`100/101` evaluated). See [docs/guides/benchmark-results.md](docs/guides/benchmark-results.md) for the complete per-dataset, all-metric report (`nDCG@10`, `R@10`, `R@30`, `Pool R@40`, `MRR@10`, zero-hit rate, and component attribution).*
+
+<details>
+<summary>Per-Dataset Breakdown (Main-3 &amp; Out-of-Domain OOD-2) and Component Ablation</summary>
+
+#### Full Hybrid (`query`) — Per-Dataset `nDCG@10` &amp; `R@30`
+
+| Dataset (Queries) | Split | Upstream `nDCG@10` | `qmde` `nDCG@10` | Δ `nDCG@10` | `R@30` (Up → `qmde`) | Pure BM25 `nDCG@10` (Up → `qmde`) |
+|---|---|---:|---:|---:|---:|---:|
+| **FiQA** (648) | Main | `0.3874` | **`0.4718`** | **`+0.0844`** | `0.6385 → 0.6675` | `0.0297 → 0.2310` |
+| **SciFact** (300) | Main | `0.7234` | **`0.7849`** | **`+0.0615`** | `0.9456 → 0.9589` | `0.0500 → 0.6554` |
+| **CQADup-Android** (699) | Main | `0.4527` | **`0.5336`** | **`+0.0808`** | `0.7499 → 0.7760` | `0.2128 → 0.3777` |
+| **Main-3 Macro** (1,647) | **Main** | **`0.5212`** | **`0.5968`** | **`+0.0756*`** `[+0.0641, +0.0871]` | **`0.7780 → 0.8008`** | **`0.0975 → 0.4214`** |
+| **CQADup-Webmasters** (506) | OOD | `0.3909` | **`0.4478`** | **`+0.0568`** | `0.6691 → 0.7038` | `0.1943 → 0.3075` |
+| **FreshStack** (100) | OOD | `0.2169` | **`0.2877`** | **`+0.0708`** | `0.3355 → 0.4453` | `0.0000 → 0.2648` |
+| **OOD-2 Macro** (606) | **OOD** | **`0.3039`** | **`0.3677`** | **`+0.0638*`** `[+0.0420, +0.0860]` | **`0.5023 → 0.5746`** | **`0.0972 → 0.2862`** |
+
+#### Component Attribution on Main-3 (1,647 queries, Full Hybrid `nDCG@10`)
+
+| Configuration | Main-3 Macro `nDCG@10` | Step Δ |
+|---|---:|---:|
+| Upstream `tobi/qmd` default (`AND` BM25 + official `offprod` + position-aware blend) | `0.5212` | — |
+| + **Rank Fusion** (`fuseRerankRanks`, replacing position-aware blend) | `0.5790` | `+0.0578` |
+| + **v2-VH SFT expansion** (`BiteCloud/qmd-query-expansion-vh-1.7B-gguf`, Profile D) + stopword/prefix hygiene | `0.5906` | `+0.0116` |
+| + **Soft-MSM BM25 + adaptive `w1` RRF weight** (current `qmde` default) | **`0.5968`** | `+0.0062` |
+
+</details>
 
 ---
 
@@ -421,6 +453,7 @@ Stores `collections`, `path_contexts`, `documents`, `documents_fts` (FTS5), `con
 - [Configuration, Trust & Output](docs/guides/configuration.md) — Full `index.yml` reference, update hooks, local `.qmd` trust model, batch memory tuning, OSC 8 editor links, `--explain`, and MCP HTTP security.
 - [Architecture & Retrieval Internals](docs/guides/architecture.md) — Smart/AST chunking, Soft-MSM BM25 math, VH-SFT Profile D contract, RRF + Rank Fusion, and SQLite schema.
 - [Benchmarking Guide](docs/guides/benchmarking.md) — Legacy v1 fixtures and Canonical Qrels v2 reproducible evaluation workflow.
+- [Head-to-Head Benchmark Results](docs/guides/benchmark-results.md) — Full 5-dataset, all-metric comparison of upstream `tobi/qmd` vs `qmde` (`search`, `query --no-rerank`, `query`, and component attribution).
 
 ---
 

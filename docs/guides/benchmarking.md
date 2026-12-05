@@ -105,4 +105,4 @@ qmde bench finetune/benchmarks/qmd-expansion-scifact-v1 \
 - **Retrieval errors** mark the run as failed and suppress the official summary.
 - **Model format or generation errors** fall back to empty expansions for the affected query and are reported transparently via separate format/generation error rates.
 
-For SFT training pipelines, distillation datasets, and experiment archive provenance, see [`finetune/README.md`](../../finetune/README.md) and [`finetune/SFT-EXPERIMENT-ARCHIVE.md`](../../finetune/SFT-EXPERIMENT-ARCHIVE.md).
+For SFT training pipelines, distillation datasets, and experiment archive provenance, see [`finetune/README.md`](../../finetune/README.md) and [`finetune/SFT-EXPERIMENT-ARCHIVE.md`](../../finetune/SFT-EXPERIMENT-ARCHIVE.md). For full head-to-head results comparing upstream `tobi/qmd` vs `qmde` across all 5 benchmarks, see [Head-to-Head Benchmark Results](benchmark-results.md).
