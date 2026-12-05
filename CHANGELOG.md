@@ -31,6 +31,10 @@
   waits for in-flight model/context loads and detaches contexts before
   disposing them, so a concurrent call creates fresh ones instead of getting
   a disposed object. A session past its `maxDuration` releases its lease.
+- The MCP HTTP server caps request bodies at 1 MiB (override with
+  `QMD_HTTP_MAX_BODY_BYTES`). An oversized `Content-Length` gets a `413` JSON
+  error without the body being read; a body that grows past the limit while
+  streaming is cut off, which may close the connection instead of answering.
 - `qmd ls`, `qmd status`, `qmd multi-get`, `qmd doctor` and `qmd collection
   list` run their SQL through store helpers again (no inline SQL under
   `src/cli/`, enforced by a test). Output is unchanged.
