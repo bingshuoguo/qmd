@@ -23,6 +23,7 @@ import {
   type ExpandQueryOptions,
 } from "../src/index.js";
 import { setDefaultLlamaCpp } from "../src/llm.js";
+import { setConfigSource, loadConfig as loadGlobalConfig } from "../src/collections.js";
 import { VEC_COLLECTION_IDS_TABLE, VEC_ROWS_TABLE } from "../src/vec-layout.js";
 
 // =============================================================================
@@ -388,32 +389,90 @@ describe("inline config isolation", () => {
   });
 
   test("two stores with different inline configs are independent", async () => {
-    const store1 = await createStore({
-      dbPath: freshDbPath(),
-      config: {
-        collections: {
-          docs: { path: docsDir, pattern: "**/*.md" },
-        },
-      },
-    });
-
-    // Close first store (resets config source)
-    await store1.close();
-
-    const store2 = await createStore({
-      dbPath: freshDbPath(),
-      config: {
-        collections: {
-          notes: { path: notesDir, pattern: "**/*.md" },
-        },
-      },
-    });
+    const config1: CollectionConfig = { collections: { docs: { path: docsDir, pattern: "**/*.md" } } };
+    const config2: CollectionConfig = { collections: { notes: { path: notesDir, pattern: "**/*.md" } } };
+    const store1 = await createStore({ dbPath: freshDbPath(), config: config1 });
+    const store2 = await createStore({ dbPath: freshDbPath(), config: config2 });
 
     const names = (await store2.listCollections()).map(c => c.name);
     expect(names).toContain("notes");
     expect(names).not.toContain("docs");
 
+    // Write-through goes to each store's own config object, even after the other closes.
+    await store1.addCollection("one", { path: docsDir });
+    await store1.close();
+    await store2.addCollection("two", { path: notesDir });
+
+    expect(Object.keys(config1.collections).sort()).toEqual(["docs", "one"]);
+    expect(Object.keys(config2.collections).sort()).toEqual(["notes", "two"]);
+
     await store2.close();
+  });
+});
+
+describe("config source isolation between live stores", () => {
+  const readCollections = (path: string) =>
+    Object.keys((YAML.parse(readFileSync(path, "utf-8")) as CollectionConfig).collections ?? {}).sort();
+
+  test("two YAML-backed stores write to their own files, also after one closes", async () => {
+    const pathA = join(testDir, `iso-a-${Date.now()}.yml`);
+    const pathB = join(testDir, `iso-b-${Date.now()}.yml`);
+    writeFileSync(pathA, YAML.stringify({ collections: {} }));
+    writeFileSync(pathB, YAML.stringify({ collections: {} }));
+    const storeA = await createStore({ dbPath: freshDbPath(), configPath: pathA });
+    const storeB = await createStore({ dbPath: freshDbPath(), configPath: pathB });
+
+    await storeA.addCollection("a1", { path: docsDir });
+    await storeA.addContext("a1", "/", "context A");
+    await storeB.addCollection("b1", { path: notesDir });
+    await storeA.close();
+    await storeB.addCollection("b2", { path: notesDir });
+    await storeB.setGlobalContext("global B");
+
+    expect(readCollections(pathA)).toEqual(["a1"]);
+    expect(readCollections(pathB)).toEqual(["b1", "b2"]);
+    expect(YAML.parse(readFileSync(pathB, "utf-8")).global_context).toBe("global B");
+    expect(YAML.parse(readFileSync(pathA, "utf-8")).global_context).toBeUndefined();
+
+    await storeB.close();
+  });
+
+  test("a YAML-backed store and an inline store do not share a write target", async () => {
+    const path = join(testDir, `iso-mixed-${Date.now()}.yml`);
+    writeFileSync(path, YAML.stringify({ collections: {} }));
+    const inline: CollectionConfig = { collections: {} };
+    const yamlStore = await createStore({ dbPath: freshDbPath(), configPath: path });
+    const inlineStore = await createStore({ dbPath: freshDbPath(), config: inline });
+
+    await yamlStore.addCollection("on-disk", { path: docsDir });
+    await inlineStore.addCollection("in-memory", { path: notesDir });
+    await inlineStore.renameCollection("in-memory", "renamed");
+
+    expect(readCollections(path)).toEqual(["on-disk"]);
+    expect(Object.keys(inline.collections)).toEqual(["renamed"]);
+
+    await yamlStore.close();
+    await inlineStore.close();
+  });
+
+  test("opening and closing SDK stores leaves the process-wide config source alone", async () => {
+    const globalConfig: CollectionConfig = { collections: { cli: { path: docsDir, pattern: "**/*.md" } } };
+    setConfigSource({ config: globalConfig });
+    try {
+      const path = join(testDir, `iso-global-${Date.now()}.yml`);
+      writeFileSync(path, YAML.stringify({ collections: {} }));
+      const yamlStore = await createStore({ dbPath: freshDbPath(), configPath: path });
+      const inlineStore = await createStore({ dbPath: freshDbPath(), config: { collections: {} } });
+      await yamlStore.addCollection("sdk", { path: notesDir });
+      await inlineStore.removeCollection("missing");
+      await yamlStore.close();
+      await inlineStore.close();
+
+      expect(loadGlobalConfig()).toBe(globalConfig);
+      expect(Object.keys(globalConfig.collections)).toEqual(["cli"]);
+    } finally {
+      setConfigSource(undefined);
+    }
   });
 });
 
